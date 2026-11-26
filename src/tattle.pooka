@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Route typed events through an immutable bus that can be passed to an
+//// application, a request handler, or a test.
+
+module tattle
+
+import pooka/list
+
+/// A single event or one of the three steps in a timing span.
+enum Phase {
+  Instant,
+  Start,
+  Stop,
+  Exception
+}
+
+/// Event names are lists so a handler for `["http"]` can receive
+/// `["http", "request"]`. A span reports duration only when work ends.
+class Event(
+  name: List(String),
+  phase: Phase,
+  metadata: a,
+  duration_us: Option(Int),
+  failure_kind: Option(String)
+)
+
+/// Counts matching handlers that ran and those that raised.
+class Delivery(delivered: Int, failed: Int)
+
+class _Handler(id: String, prefix: List(String), callback: fn(Event(a)) -> Nil)
+
+/// A bus fixes one metadata type and keeps its subscriptions with it.
+class Bus(a) {
+  let _handlers: List(_Handler(a))
+
+  new(handlers: List(_Handler(a))) {
+    self._handlers = handlers
+  }
+
+  /// Return a bus with a handler for the prefix. An empty prefix matches any
+  /// event. Registering an existing ID replaces that handler.
+  ///
+  /// ```pooka
+  /// let bus = tattle.new().attach("observer", ["http"], fn(_) { Nil })
+  /// ```
+  attach(id: String, prefix: List(String), callback: fn(Event(a)) -> Nil) -> Bus(
+    a
+  ) {
+    Bus([_Handler(id, prefix, callback), ..list.filter(_handlers, fn(handler) {
+      handler.id != id
+    })])
+  }
+
+  /// Return a bus with the named handler removed.
+  detach(id: String) -> Bus(a) {
+    Bus(list.filter(_handlers, fn(handler) { handler.id != id }))
+  }
+
+  /// Deliver synchronously, newest handler first. Failed handlers are counted
+  /// and delivery continues to the other matching handlers.
+  dispatch(event: Event(a)) -> Delivery {
+    list.fold(_handlers, Delivery(0, 0), fn(count, handler) {
+      match _matches(handler.prefix, event.name) {
+        False -> count
+        True ->
+        match _Runtime.deliver(fn() { handler.callback(event) }) {
+          True -> Delivery(count.delivered + 1, count.failed)
+          False -> Delivery(count.delivered, count.failed + 1)
+        }
+      }
+    })
+  }
+}
+
+external _Runtime from erlang "tattle_ffi" {
+  deliver(work: fn() -> Nil) -> Bool
+
+  span(
+    work: fn() -> a,
+    stop: fn(Int) -> Nil,
+    fail: fn(String, Int) -> Nil
+  ) -> a
+}
+
+/// Start with an empty bus. Its metadata type follows from its first use.
+///
+/// ```pooka
+/// let bus = tattle.new()
+/// assert tattle.emit(bus, ["worker", "ready"], "mail").delivered == 0
+/// ```
+new() -> Bus(a) {
+  Bus([])
+}
+
+/// Send an instant event and count deliveries.
+///
+/// ```pooka
+/// let counts = tattle.emit(bus, ["http", "request"], "/books")
+/// ```
+emit(bus: Bus(a), name: List(String), metadata: a) -> Delivery {
+  bus.dispatch(Event(name, Phase.Instant, metadata, None, None))
+}
+
+/// Emit start and stop events around a callback using a monotonic clock.
+/// A BEAM exception emits an exception event and propagates to the caller.
+/// Handler failures do not change the callback result.
+///
+/// ```pooka
+/// let status = tattle.span(bus, ["http", "request"], "/books", fn() { 200 })
+/// ```
+span(bus: Bus(a), name: List(String), metadata: a, work: fn() -> b) -> b {
+  let _ = bus.dispatch(Event(name, Phase.Start, metadata, None, None))
+  _Runtime.span(
+    work,
+    fn(duration) {
+      let _ = bus.dispatch(
+        Event(name, Phase.Stop, metadata, Some(duration), None)
+      )
+      Nil
+    },
+    fn(kind, duration) {
+      let _ = bus.dispatch(
+        Event(name, Phase.Exception, metadata, Some(duration), Some(kind))
+      )
+      Nil
+    }
+  )
+}
+
+_matches(prefix: List(String), name: List(String)) -> Bool {
+  match #(prefix, name) {
+    #([], _) -> True
+    #([expected, ..rest], [actual, ..tail]) -> expected == actual && _matches(
+      rest,
+      tail
+    )
+    _ -> False
+  }
+}

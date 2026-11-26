@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module tattle_test
+
+import tattle.{Event, Phase}
+
+external _Probe from erlang "tattle_probe" {
+  record(event: Event(Int)) -> Nil
+
+  events() -> List(Event(Int))
+
+  attempt(work: fn() -> Nil) -> Bool
+}
+
+test "prefix subscriptions are immutable and replace matching IDs" {
+  let empty = tattle.new()
+  let attached = empty.attach("collector", ["http"], _Probe.record)
+  let replaced = attached.attach("collector", ["db"], _Probe.record)
+  assert tattle.emit(empty, ["http"], 1).delivered == 0
+  assert tattle.emit(attached, ["http", "request"], 2).delivered == 1
+  assert tattle.emit(replaced, ["http", "request"], 3).delivered == 0
+  assert tattle.emit(replaced, ["db", "query"], 4).delivered == 1
+  assert tattle.emit(replaced.detach("collector"), ["db"], 5).delivered == 0
+  let assert [request, query] = _Probe.events()
+  assert request.phase == Phase.Instant
+  assert request.metadata == 2
+  assert query.metadata == 4
+}
+
+test "a failing handler does not prevent delivery" {
+  let bus = tattle.new()
+    .attach("collector", [], _Probe.record)
+    .attach("broken", [], fn(_) { panic as "handler failure" })
+  let counts = tattle.emit(bus, ["test"], 5)
+  assert counts.delivered == 1
+  assert counts.failed == 1
+  let assert [event] = _Probe.events()
+  assert event.metadata == 5
+}
+
+test "spans preserve callback values and emit monotonic durations" {
+  let bus = tattle.new().attach("collector", [], _Probe.record)
+  assert tattle.span(bus, ["job"], 7, fn() { "done" }) == "done"
+  let assert [start, stop] = _Probe.events()
+  assert start.phase == Phase.Start
+  assert start.duration_us == None
+  assert stop.phase == Phase.Stop
+  assert stop.metadata == 7
+  let assert Some(elapsed) = stop.duration_us
+  assert elapsed >= 0
+}
+
+test "exceptions are observed and re-raised" {
+  let bus = tattle.new().attach("collector", [], _Probe.record)
+  assert _Probe.attempt(fn() {
+    tattle.span(bus, ["job"], 9, fn() -> Nil { panic as "job failed" })
+  })
+  let assert [start, failed] = _Probe.events()
+  assert start.phase == Phase.Start
+  assert failed.phase == Phase.Exception
+  assert failed.failure_kind == Some("error")
+  let assert Some(elapsed) = failed.duration_us
+  assert elapsed >= 0
+}

@@ -1,0 +1,10 @@
+name = "tattle"
+version = "1.0.0"
+description = "Typed events and timing spans for Pooka"
+authors = ["Peregrine Finch"]
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "peregrinefinch", repo = "tattle" }
+links = [{ title = "Compiler", href = "https://github.com/pooka-lang/pooka" }]
+
+[dependencies]
+pooka_stdlib = ">= 0.4.1 and < 1.0.0"
