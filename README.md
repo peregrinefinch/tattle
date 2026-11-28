@@ -6,6 +6,14 @@
 
 Send typed events and measure work using a bus you pass to the code that needs it. Each bus fixes its metadata type. An HTTP service might use a record with a route and request ID, while a worker might use a job name.
 
+## Installation
+
+```sh
+pooka add tattle
+```
+
+## Usage
+
 ```pooka
 module main
 
